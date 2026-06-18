@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Logs
+logs/
+*.log
+
+# ChromaDB
+data/vector_db/
+
+# Processed files
+data/processed/
+
+# Raw uploaded files
+data/raw/
+
+# Generated markdown
+data/markdown/
+
+# Environment variables
+.env
+
+# VS Code
+.vscode/
+
+# Next.js
+ui/.next/
+ui/node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
