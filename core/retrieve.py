@@ -48,7 +48,7 @@ def generate_query_embedding(query):
         logger.error(f"Failed to generate embedding for query string: {e}")
         raise RuntimeError(f"Ollama embedding engine failure: {e}")
 
-def query_vector_db(query, top_k=3):
+def query_vector_db(query,top_k=3):
     """Queries ChromaDB to retrieve context matching the question."""
     collection = get_collection()
     
@@ -74,14 +74,36 @@ def query_vector_db(query, top_k=3):
     metadatas = results["metadatas"][0]
     distances = results["distances"][0]
 
-    for doc, meta, dist in zip(documents, metadatas, distances):
+    for doc, meta, dist in zip(
+    documents,
+    metadatas,
+    distances
+    ):
         retrieved_chunks.append({
+            "chunk_id": meta.get(
+                "chunk_id",
+                "unknown"
+            ),
+
             "text": doc,
-            "source": meta.get("source", "Unknown"),
-            "section": meta.get("section", "General"),
-            "subsection": meta.get("subsection", "General"),
+
+            "source": meta.get(
+                "source",
+                "Unknown"
+            ),
+
+            "section": meta.get(
+                "section",
+                "General"
+            ),
+
+            "subsection": meta.get(
+                "subsection",
+                "General"
+            ),
+
             "distance": dist
-        })
+    })
 
     # FIXED: Replaced unconfigured asyncio logger with safe standard logging utilities
     logger.info(f"Executed query. Collection total count context: {collection.count()}")

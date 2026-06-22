@@ -1,11 +1,14 @@
 import ollama
-from core.retrieve import query_vector_db
+import time
 
+from core.retrieve import query_vector_db
+from utils.logger import log_query
+from utils.redaction import redact
 # --------------------------------------------------
 # Retrieval Configuration
 # --------------------------------------------------
 
-DEFAULT_THRESHOLD = 0.75
+DEFAULT_THRESHOLD = 2.0
 
 
 # --------------------------------------------------
@@ -76,7 +79,6 @@ ANSWER:
 # --------------------------------------------------
 # Citations
 # --------------------------------------------------
-
 def build_citations(chunks):
 
     citations = []
@@ -86,22 +88,20 @@ def build_citations(chunks):
 
         key = (
             chunk["source"],
-            chunk["section"]
+            chunk.get("section")
         )
 
-        if key not in seen:
+        if key in seen:
+            continue
 
-            citations.append(
-                {
-                    "source": chunk["source"],
-                    "section": chunk["section"]
-                }
-            )
+        seen.add(key)
 
-            seen.add(key)
+        citations.append({
+            "source": chunk["source"],
+            "section": chunk.get("section", "")
+        })
 
     return citations
-
 
 # --------------------------------------------------
 # Confidence Score
@@ -112,15 +112,18 @@ def get_confidence(chunks):
     if not chunks:
         return "Low"
 
-    best_distance = min(
+    distances = [
         chunk["distance"]
         for chunk in chunks
-    )
+    ]
 
-    if best_distance <= 0.30:
+    avg_distance = sum(distances) / len(distances)
+    best_distance = min(distances)
+
+    if best_distance <= 0.85 and avg_distance <= 0.95:
         return "High"
 
-    elif best_distance <= 0.60:
+    if best_distance <= 1.0:
         return "Medium"
 
     return "Low"
@@ -157,7 +160,7 @@ def format_sources(chunks):
 
 def answer_question(
     question,
-    top_k=4,
+    top_k=5,
     threshold=DEFAULT_THRESHOLD
 ):
     """
@@ -170,6 +173,8 @@ def answer_question(
         "confidence": "High"
     }
     """
+    question = redact(question)
+    start_time = time.time()
 
     # ----------------------------------------
     # Retrieve
@@ -181,13 +186,6 @@ def answer_question(
 
 
 
-    for chunk in raw_chunks:
-        print(
-            f"{chunk['source']} | "
-            f"{chunk['section']} | "
-            f"Distance: {chunk['distance']:.4f}"
-        )
-
     # ----------------------------------------
     # Filter
     # ----------------------------------------
@@ -195,12 +193,30 @@ def answer_question(
         raw_chunks,
         threshold
     )
+    chunk_ids = [
+    chunk.get("chunk_id", "unknown")
+    for chunk in chunks
+    ]
 
     
 
     if not chunks:
 
         print("\nNo chunks passed threshold filtering.")
+
+        latency = round(
+            time.time() - start_time,
+            2
+        )
+
+        log_query(
+            question=question,
+            answer="Information not found in knowledge base.",
+            latency=latency,
+            confidence="Low",
+            chunk_ids=[],
+            citations=[]
+        )
 
         return {
             "answer": "Information not found in knowledge base.",
@@ -212,7 +228,6 @@ def answer_question(
     # Build Context
     # ----------------------------------------
     context = build_context(chunks)
-
     
 
     # ----------------------------------------
@@ -242,43 +257,93 @@ def answer_question(
 
             if hasattr(chunk, "response"):
                 token = chunk.response
+
             elif isinstance(chunk, dict):
-                token = chunk.get("response", "")
+                token = chunk.get(
+                    "response",
+                    ""
+                )
+
             else:
                 token = ""
 
             full_response.append(token)
 
-        answer = "".join(full_response).strip()
+        answer = "".join(
+            full_response
+        ).strip()
 
-        print("\n========== ANSWER GENERATED ==========")
-        print(answer[:500])
+
+        if answer.startswith(
+            "Information not found in knowledge base."
+        ):
+            answer = "Information not found in knowledge base."
 
         if not answer:
-            answer = "Information not found in knowledge base."
+            answer = (
+                "Information not found in knowledge base."
+            )
 
     except Exception as e:
 
-        print(f"\nGeneration Error: {e}")
+        print(
+            f"\nGeneration Error: {e}"
+        )
+
+        latency = round(
+            time.time() - start_time,
+            2
+        )
+
+        log_query(
+            question=question,
+            answer="Generation failure.",
+            latency=latency,
+            confidence="Low",
+            chunk_ids=chunk_ids,
+            citations=[]
+        )
 
         return {
             "answer": "Generation failure.",
             "citations": [],
             "confidence": "Low"
         }
+    
+    latency = round(
+        time.time() - start_time,
+        2
+    )
 
-    # ----------------------------------------
-    # Return Final Response
-    # ----------------------------------------
+    citations = build_citations(
+        chunks
+    )
+
+    confidence = get_confidence(
+        chunks
+    )
+
     result = {
         "answer": answer,
-        "citations": build_citations(chunks),
-        "confidence": get_confidence(chunks)
+        "citations": citations,
+        "confidence": confidence,
+
+        # Evaluation support
+        "chunk_ids": chunk_ids,
+        "context": context
     }
 
-    
+    log_query(
+        question=question,
+        answer=answer,
+        latency=latency,
+        confidence=confidence,
+        chunk_ids=chunk_ids,
+        citations=citations
+    )
 
     return result
+
 
 # --------------------------------------------------
 # Terminal Streaming Version
@@ -321,11 +386,13 @@ def answer_question_stream(
 
     full_response = []
 
-    stream = ollama.generate(
+    response = ollama.generate(
         model="qwen2.5",
         prompt=prompt,
-        stream=True
+        stream=False
     )
+
+    answer = response["response"].strip()
 
     for chunk in stream:
 

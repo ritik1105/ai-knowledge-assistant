@@ -85,6 +85,7 @@ def build_vector_db(chunks):
             batch_ids.append(str(chunk_id))
             batch_embeddings.append(embedding)
             batch_metadatas.append({
+                "chunk_id": str(chunk_id),
                 "source": chunk["source"],
                 "section": chunk["section"],
                 "subsection": chunk["subsection"],
@@ -164,6 +165,9 @@ def embed_chunks(chunks):
 
         batch_metadatas.append(
             {
+                "chunk_id":
+                    str(chunk_id),
+
                 "source":
                     chunk["source"],
 

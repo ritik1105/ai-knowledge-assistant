@@ -1,10 +1,12 @@
 from pathlib import Path
 import json
+import hashlib
+import re
 
 # Modified Chunking parameters for shorter, high-density RAG datasets
 # We target a smaller, overlapping sliding character window to maximize chunks safely.
-CHARACTER_CHUNK_SIZE = 800  # Roughly 35-40 words per chunk
-CHARACTER_OVERLAP = 150      # Roughly 12-15 words of overlap
+CHARACTER_CHUNK_SIZE = 1200  # Roughly 35-40 words per chunk
+CHARACTER_OVERLAP = 250      # Roughly 12-15 words of overlap
 STEP = CHARACTER_CHUNK_SIZE - CHARACTER_OVERLAP
 
 # Project directories
@@ -24,107 +26,191 @@ def read_file(file_path):
         print(f"Error reading {file_path}: {e}")
         return ""
 
-import re
+def normalize_text(text):
+    """
+    Clean and normalize text before chunking.
+    Improves embedding quality and retrieval accuracy.
+    """
+
+    # Remove HTML tags
+    text = re.sub(r'<[^>]+>', ' ', text)
+
+    # Remove markdown headers
+    text = re.sub(r'#+\s*', '', text)
+
+    # Replace table separators
+    text = re.sub(r'\|+', ' ', text)
+
+    # Collapse whitespace
+    text = re.sub(r'\s+', ' ', text)
+
+    return text.strip()
 
 def extract_sections(content):
     """
-    An ultra-robust section extractor that catches Markdown, HTML, 
-    and Bolded variations of sub-headers to fix the 'General' bug permanently.
+    Extract sections/subsections from markdown-like documents.
+
+    Improvements:
+    - Preserves line breaks
+    - Handles H1/H2/H3 markdown headers
+    - Handles numbered subsection titles (1.2 Something)
+    - Prevents accidental loss of list items
+    - Much simpler and more predictable
     """
+
     sections = []
-    
+
     current_section = "Document Introduction"
     current_subsection = "General"
+
     buffer = []
+
+    def save_buffer():
+        nonlocal buffer
+
+        if buffer:
+            sections.append({
+                "section": current_section,
+                "subsection": current_subsection,
+                "content": "\n".join(buffer).strip()
+            })
+            buffer = []
 
     lines = content.splitlines()
 
     for line in lines:
-        line_stripped = line.strip()
-        if not line_stripped:
+
+        line = line.rstrip()
+
+        if not line.strip():
             continue
 
-        # 1. Standardize cleaning variations (remove bold markers from headers if present)
-        clean_line = line_stripped.replace("**", "").replace("__", "").strip()
+        clean_line = (
+            line.replace("**", "")
+                .replace("__", "")
+                .strip()
+        )
 
-        # -------------------------------------------------------------
-        # DETECT MAIN SECTIONS (H1 / # / Underlined with ===)
-        # -------------------------------------------------------------
-        if line_stripped.startswith("# ") or line_stripped.startswith("<h1>") or (line_stripped.startswith("===") and buffer):
-            if buffer:
-                # If we hit an underline match, the header text is actually the last item in the buffer
-                section_content = " ".join(buffer[:-1]) if line_stripped.startswith("===") else " ".join(buffer)
-                if section_content.strip():
-                    sections.append({
-                        "section": current_section,
-                        "subsection": current_subsection,
-                        "content": section_content
-                    })
-            
-            if not line_stripped.startswith("==="):
-                current_section = re.sub(r'<[^>]*>', '', line_stripped.lstrip("# ")).strip()
-            elif buffer:
-                current_section = buffer[-1]
-                
+        # --------------------------------------------------
+        # H1 SECTION
+        # --------------------------------------------------
+        if line.startswith("# "):
+
+            save_buffer()
+
+            current_section = line[2:].strip()
             current_subsection = "General"
-            buffer = []
 
-        # -------------------------------------------------------------
-        # DETECT SUBSECTIONS (## / ### / <h2> / <h3> / Bold text alone)
-        # -------------------------------------------------------------
-        elif (
-            line_stripped.startswith("## ") or 
-            line_stripped.startswith("### ") or 
-            line_stripped.startswith("<h2>") or 
-            line_stripped.startswith("<h3>") or
-            # Catch plain lines that match common header properties (e.g., "2.1 Standard Operating Hours")
-            re.match(r'^\d+\.\d+\s+[A-Z]', clean_line) or
-            # Catch completely bolded standalone lines often spit out by converters
-            (line_stripped.startswith("**") and line_stripped.endswith("**") and len(clean_line.split()) <= 6)
+            continue
+
+        # --------------------------------------------------
+        # H2 / H3 SUBSECTION
+        # --------------------------------------------------
+        if line.startswith("## "):
+
+            save_buffer()
+
+            current_subsection = line[3:].strip()
+
+            continue
+
+        if line.startswith("### "):
+
+            save_buffer()
+
+            current_subsection = line[4:].strip()
+
+            continue
+
+        # --------------------------------------------------
+        # HTML HEADERS
+        # --------------------------------------------------
+        if line.startswith("<h1>"):
+
+            save_buffer()
+
+            current_section = re.sub(
+                r"<[^>]+>",
+                "",
+                line
+            ).strip()
+
+            current_subsection = "General"
+
+            continue
+
+        if line.startswith("<h2>") or line.startswith("<h3>"):
+
+            save_buffer()
+
+            current_subsection = re.sub(
+                r"<[^>]+>",
+                "",
+                line
+            ).strip()
+
+            continue
+
+        # --------------------------------------------------
+        # NUMBERED SUBSECTION TITLES
+        #
+        # Example:
+        # 1.2 Structural Rating Tier Breakdown
+        # 3.4 Promotion Criteria
+        # --------------------------------------------------
+        if (
+            re.match(
+                r"^\d+\.\d+\s+.+$",
+                clean_line
+            )
+            and len(clean_line.split()) <= 12
         ):
-            # Save whatever text was active under the previous subsection context
-            if buffer:
-                sections.append({
-                    "section": current_section,
-                    "subsection": current_subsection,
-                    "content": " ".join(buffer)
-                })
-            
-            # Clean up raw markdown/HTML syntax to extract the raw text title
-            sub_title = re.sub(r'<[^>]*>', '', line_stripped).lstrip("# ").replace("**", "").strip()
-            current_subsection = sub_title if sub_title else "General"
-            buffer = []
 
-        # -------------------------------------------------------------
-        # REGULAR CONTENT LINES
-        # -------------------------------------------------------------
-        else:
-            buffer.append(line_stripped)
+            save_buffer()
 
-    # Catch the remaining block at the end of the file loop execution
-    if buffer:
-        sections.append({
-            "section": current_section,
-            "subsection": current_subsection,
-            "content": " ".join(buffer)
-        })
+            current_subsection = clean_line
+
+            continue
+
+        # --------------------------------------------------
+        # SHORT BOLD TITLES
+        # --------------------------------------------------
+        if (
+            line.startswith("**")
+            and line.endswith("**")
+            and len(clean_line.split()) <= 8
+        ):
+
+            save_buffer()
+
+            current_subsection = clean_line
+
+            continue
+
+        # --------------------------------------------------
+        # NORMAL CONTENT
+        # --------------------------------------------------
+        buffer.append(line)
+
+    save_buffer()
 
     return sections
 
-import hashlib
-
 def chunk_text(markdown_files):
     """
-    Create highly granular chunks using a character window over text segments.
+    Gate 6B - Robust Chunking
 
-    Gate 6B:
-    Uses deterministic hash-based chunk IDs so that the same chunk
-    always gets the same ID across rebuilds.
+    Improvements:
+    - Deterministic chunk IDs
+    - Never discards valid text
+    - Preserves tail content
+    - Handles short sections correctly
     """
 
     chunks = []
 
     for file in markdown_files:
+
         content = read_file(file)
 
         if not content.strip():
@@ -133,44 +219,82 @@ def chunk_text(markdown_files):
         sections = extract_sections(content)
 
         for section_data in sections:
+
             section = section_data["section"]
             subsection = section_data["subsection"]
-            text_content = section_data["content"]
+            text_content = normalize_text(section_data["content"])
 
-            for start in range(
-                0,
-                len(text_content),
-                STEP
-            ):
-                end = start + CHARACTER_CHUNK_SIZE
+            if not text_content:
+                continue
+
+            text_length = len(text_content)
+
+            # --------------------------------------------------
+            # Small sections
+            # Store entire section as a single chunk
+            # --------------------------------------------------
+            if text_length <= CHARACTER_CHUNK_SIZE:
+
+                chunk_id = hashlib.md5(
+                    (
+                        f"{file.name}|"
+                        f"{section}|"
+                        f"{subsection}|"
+                        f"0"
+                    ).encode("utf-8")
+                ).hexdigest()
+
+                chunks.append({
+                    "chunk_id": chunk_id,
+                    "source": file.name,
+                    "section": section,
+                    "subsection": subsection,
+                    "text": text_content,
+                })
+
+                continue
+
+            # --------------------------------------------------
+            # Large sections
+            # Sliding window chunking
+            # --------------------------------------------------
+            start = 0
+
+            while start < text_length:
+
+                end = min(
+                    start + CHARACTER_CHUNK_SIZE,
+                    text_length
+                )
 
                 chunk_text_segment = (
                     text_content[start:end]
                     .strip()
                 )
 
-                if len(chunk_text_segment) < 15:
-                    continue
+                # Only skip truly empty chunks
+                if chunk_text_segment:
 
-                
-                chunk_id = hashlib.md5(
-                    (
-                        f"{file.name}|"
-                        f"{section}|"
-                        f"{subsection}|"
-                        f"{start}"
-                    ).encode("utf-8")
-                ).hexdigest()
+                    chunk_id = hashlib.md5(
+                        (
+                            f"{file.name}|"
+                            f"{section}|"
+                            f"{subsection}|"
+                            f"{start}"
+                        ).encode("utf-8")
+                    ).hexdigest()
 
-                chunk_object = {
-                    "chunk_id": chunk_id,
-                    "source": file.name,
-                    "section": section,
-                    "subsection": subsection,
-                    "text": chunk_text_segment,
-                }
+                    chunks.append({
+                        "chunk_id": chunk_id,
+                        "source": file.name,
+                        "section": section,
+                        "subsection": subsection,
+                        "text": chunk_text_segment,
+                    })
 
-                chunks.append(chunk_object)
+                start += STEP
+
+    print(f"Generated {len(chunks)} chunks.")
 
     return chunks
 
